@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tri-model OCR Reviewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mongolian&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="title">Tri-model OCR Reviewer</div>
+  <div class="who">
+    Reviewer: <span id="reviewer-name">—</span>
+    <a href="#" id="change-reviewer">change</a>
+  </div>
+</header>
+
+<section id="setup">
+  <div class="setup-grid">
+    <label class="up dropzone" id="dz-decisions">
+      <span class="num">1</span> Decisions CSV
+      <input type="file" id="file-decisions" accept=".csv">
+      <em id="status-decisions" class="status">drop here or click</em>
+    </label>
+    <label class="up dropzone" id="dz-crops">
+      <span class="num">2</span> Crops folder
+      <input type="file" id="file-crops" webkitdirectory directory multiple>
+      <em id="status-crops" class="status">drop folder here or click</em>
+    </label>
+    <label class="up dropzone" id="dz-pdf">
+      <span class="num">3</span> Source PDF <em style="font-weight:400;font-size:11px;color:#9ca3af">(optional, for page context)</em>
+      <input type="file" id="file-pdf" accept="application/pdf,.pdf">
+      <em id="status-pdf" class="status">drop here or click</em>
+    </label>
+  </div>
+
+  <div id="dashboard" class="hidden">
+    <div id="dash-stats">
+      <div class="stat"><div class="big" id="stat-total">0</div><div class="lab">total slots</div></div>
+      <div class="stat"><div class="big" id="stat-auto">0</div><div class="lab" id="stat-auto-label">auto-accepted (≥0.90)</div></div>
+      <div class="stat"><div class="big" id="stat-auto-art">0</div><div class="lab" id="stat-auto-art-label">auto-artifact (lonely col)</div><div class="diag" id="stat-auto-art-diag" style="font-size:10px;color:#94a3b8;margin-top:4px"></div></div>
+      <div class="stat"><div class="big" id="stat-queue">0</div><div class="lab">to review</div></div>
+      <div class="stat"><div class="big" id="stat-done">0</div><div class="lab">reviewed</div></div>
+    </div>
+    <div id="dash-controls">
+      <div class="ctrl">
+        <label for="opt-threshold">Auto-accept threshold</label>
+        <div class="ctrl-row">
+          <input type="range" id="opt-threshold" min="0" max="1" step="0.01" value="0.90">
+          <input type="number" id="opt-threshold-num" min="0" max="1" step="0.01" value="0.90">
+        </div>
+        <em class="ctrl-hint">pick/substitute rows at or above this confidence are auto-accepted</em>
+      </div>
+      <div class="ctrl">
+        <label for="opt-filter">Review queue contents</label>
+        <select id="opt-filter">
+          <option value="below_and_defers" selected>below threshold + all defers (default)</option>
+          <option value="defers_only">defers only</option>
+          <option value="below_only">below threshold only (skip defers)</option>
+          <option value="all">everything (review every row)</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label for="opt-lonely-col">Auto-artifact: max words/column</label>
+        <div class="ctrl-row">
+          <input type="range" id="opt-lonely-col" min="1" max="10" step="1" value="2">
+          <input type="number" id="opt-lonely-col-num" min="1" max="10" step="1" value="2">
+        </div>
+        <em class="ctrl-hint">columns with this many words or fewer are candidates</em>
+      </div>
+      <div class="ctrl">
+        <label for="opt-lonely-conf">Auto-artifact: max confidence</label>
+        <div class="ctrl-row">
+          <input type="range" id="opt-lonely-conf" min="0" max="1" step="0.01" value="0.60">
+          <input type="number" id="opt-lonely-conf-num" min="0" max="1" step="0.01" value="0.60">
+        </div>
+        <em class="ctrl-hint">defers, or rows with confidence below this, get pre-filled</em>
+      </div>
+      <div class="ctrl-actions">
+        <button id="btn-start" class="primary">Start review →</button>
+        <button id="btn-download" class="primary">Download CSV</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="review" class="hidden">
+  <div id="review-header">
+    <button id="btn-back-setup">← back to setup</button>
+    <span id="progress">0 / 0</span>
+    <span id="slot-meta"></span>
+    <button id="btn-download-2" class="primary">Download CSV</button>
+  </div>
+
+  <div id="review-body">
+
+  <div id="pdf-panel" class="hidden">
+    <div id="pdf-header">
+      <button id="btn-pdf-toggle">📄 hide</button>
+      <button id="btn-pdf-prev" title="previous page">◀</button>
+      <button id="btn-pdf-next" title="next page">▶</button>
+      <button id="btn-pdf-reset" title="reset to auto-mapped page">⟲</button>
+      <span id="pdf-meta">—</span>
+      <span id="pdf-status" class="pdf-status hidden">rendering…</span>
+    </div>
+    <div id="pdf-canvas-wrap">
+      <canvas id="pdf-canvas"></canvas>
+    </div>
+  </div>
+
+  <div id="review-right">
+
+  <div id="card">
+    <div id="image-pane">
+      <img id="crop-img" alt="word crop">
+      <div id="crop-missing" class="missing hidden">image not found</div>
+    </div>
+
+    <div id="streams">
+      <div class="stream" data-src="c">
+        <div class="src-label">CRNN <span class="agent-badge hidden">agent</span> <span class="conf-chip hidden" id="conf-c"></span> <span class="agree-chip hidden" id="agree-c"></span> <span class="picked-tag hidden">your pick</span></div>
+        <div class="roman" id="roman-c">—</div>
+        <div class="manchu" id="manchu-c">—</div>
+        <div class="gloss" id="gloss-c"></div>
+        <div class="hint">click or press <kbd>1</kbd></div>
+      </div>
+      <div class="stream" data-src="l">
+        <div class="src-label">Llama <span class="agent-badge hidden">agent</span> <span class="conf-chip hidden" id="conf-l"></span> <span class="agree-chip hidden" id="agree-l"></span> <span class="picked-tag hidden">your pick</span></div>
+        <div class="roman" id="roman-l">—</div>
+        <div class="manchu" id="manchu-l">—</div>
+        <div class="gloss" id="gloss-l"></div>
+        <div class="hint">click or press <kbd>2</kbd></div>
+      </div>
+      <div class="stream" data-src="p">
+        <div class="src-label">Pixtral <span class="agent-badge hidden">agent</span> <span class="conf-chip hidden" id="conf-p"></span> <span class="agree-chip hidden" id="agree-p"></span> <span class="picked-tag hidden">your pick</span></div>
+        <div class="roman" id="roman-p">—</div>
+        <div class="manchu" id="manchu-p">—</div>
+        <div class="gloss" id="gloss-p"></div>
+        <div class="hint">click or press <kbd>3</kbd></div>
+      </div>
+      <div class="stream override-stream" id="override-stream">
+        <div class="src-label">Override <span class="picked-tag hidden">your pick</span></div>
+        <input type="text" id="override-input" autocomplete="off" spellcheck="false" placeholder="type or press space…">
+        <div class="manchu" id="manchu-override"></div>
+        <div class="gloss" id="gloss-override"></div>
+        <div class="hint">v/q→ū, x→š · <kbd>space</kbd> or <kbd>O</kbd> focus · <kbd>Enter</kbd> save</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="actions">
+    <button id="btn-prev">← prev</button>
+    <button id="btn-skip">skip →</button>
+    <button id="btn-clear" class="warn">clear my decision</button>
+    <button id="btn-artifact" class="danger">delete (artifact) <kbd>A</kbd></button>
+  </div>
+
+  <div id="current-decision-banner" class="hidden">
+    <span class="cd-label">Current decision:</span>
+    <span id="cd-kind"></span>
+    <span id="cd-token"></span>
+    <span id="cd-meta"></span>
+  </div>
+
+  <div id="agent-info">
+    <div class="ai-row"><b>agent decision:</b> <span id="ai-decision">—</span> <b>conf:</b> <span id="ai-conf">—</span> <b>chose:</b> <span id="ai-chosen">—</span> <span id="ai-source-tag"></span></div>
+    <div class="ai-row"><b>reasoning:</b> <span id="ai-reasoning">—</span></div>
+  </div>
+
+  </div><!-- /#review-right -->
+  </div><!-- /#review-body -->
+</section>
+
+<div id="toast" class="hidden"></div>
+
+<script src="papaparse.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

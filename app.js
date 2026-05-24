@@ -23,6 +23,19 @@ const DEFAULT_LONELY_COL_SIZE = 2;
 const DEFAULT_LONELY_CONF = 0.60;
 const AUTO_ARTIFACT_TAG = "auto:lonely-disagree";
 
+// Tags written by an upstream "2nd-layer" agent that pre-fills the human_*
+// columns before the file ever reaches this app. The app recognizes these so
+// it can: (a) preserve them across pre-passes, (b) expose a queue filter for
+// the explicit-defer ones, and (c) skip the rest from the default queue.
+const SECOND_LAYER_DEFER_TAG = "auto:defer-to-human";
+function is2ndLayerReviewer(reviewer) {
+  // Any "auto:" reviewer that isn't this app's own auto-artifact stamp came
+  // from upstream. (auto:first-agent-high-conf, auto:second-layer-v*, …)
+  const r = (reviewer || "");
+  return r.startsWith("auto:") && r !== AUTO_ARTIFACT_TAG;
+}
+function isUpstreamPrefill(row) { return is2ndLayerReviewer(row.human_reviewer); }
+
 const state = {
   reviewer: "",
   decisionsHeaders: null,
@@ -56,6 +69,10 @@ const state = {
   queueFilter: DEFAULT_FILTER,
   lonelyColSize: DEFAULT_LONELY_COL_SIZE,
   lonelyConf: DEFAULT_LONELY_CONF,
+
+  // Set true after ingesting a decisions CSV in which any row's
+  // human_reviewer starts with "auto:" (a 2nd-layer prefill file).
+  is2ndLayer: false,
 };
 
 /* ---------- helpers ---------- */
@@ -549,16 +566,57 @@ async function ingestDecisions(file) {
   state.decisionsHeaders = headers;
   state.decisionsRows = rows;
 
+  // Detect "2nd-layer" prefill files. If any row was reviewed by an "auto:*"
+  // agent (other than this app's own auto-artifact stamp, which would only
+  // ever be in a CSV exported from this app and re-uploaded), expose the
+  // 2nd-layer-defers filter option and tag state for downstream branches.
+  let prefillCount = 0, deferCount = 0;
+  for (const r of rows) {
+    if (isUpstreamPrefill(r)) prefillCount++;
+    if ((r.human_reviewer || "") === SECOND_LAYER_DEFER_TAG) deferCount++;
+  }
+  state.is2ndLayer = prefillCount > 0;
+  applySecondLayerVisibility();
+
   const stem = file.name.replace(/\.csv$/i, "");
   state.originalStem = stem;
   const m = stem.match(/__(.+)$/);
   state.runId = m ? m[1] : (rows[0] && rows[0].run_id) || "unknown-run";
 
+  const detail = state.is2ndLayer
+    ? ` · 2nd-layer prefills: ${prefillCount} (${deferCount} await human)`
+    : "";
   setStatus("status-decisions",
-    `${rows.length} rows loaded · run ${state.runId}`, "ok");
+    `${rows.length} rows loaded · run ${state.runId}${detail}`, "ok");
 
   restoreFromLocalStorage();
   recomputeStats();
+}
+
+// Show/hide the 2nd-layer-defers option in the filter dropdown based on
+// whether a 2nd-layer CSV is loaded. If the dropdown's current value is the
+// 2nd-layer option but no such file is loaded, revert to the default.
+function applySecondLayerVisibility() {
+  const opt = document.querySelector('#opt-filter option.opt-2nd-layer');
+  const sel = $("opt-filter");
+  if (!opt) return;
+  if (state.is2ndLayer) {
+    opt.hidden = false;
+    opt.disabled = false;
+    // If a prior session saved the 2nd-layer filter but the dropdown couldn't
+    // reflect it (option was hidden at restore time), select it now.
+    if (sel && state.queueFilter === "second_layer_defers_only") {
+      sel.value = "second_layer_defers_only";
+    }
+  } else {
+    opt.hidden = true;
+    opt.disabled = true;
+    if (state.queueFilter === "second_layer_defers_only") {
+      state.queueFilter = DEFAULT_FILTER;
+      if (sel) sel.value = DEFAULT_FILTER;
+      try { localStorage.setItem("review-filter", DEFAULT_FILTER); } catch (_) {}
+    }
+  }
 }
 
 /* ---------- ingest crops folder ---------- */
@@ -615,10 +673,13 @@ function qualifiesForAutoAccept(r) {
 }
 
 // Queue filter: which rows the reviewer wants to see in the queue.
-//   below_and_defers (default): everything that doesn't qualify for auto-accept
-//   defers_only                : only defers
-//   below_only                 : pick/substitute below threshold, skip defers
-//   all                        : everything (even auto-accept-eligible rows)
+//   below_and_defers (default)  : everything that doesn't qualify for auto-accept
+//   defers_only                 : only defers
+//   below_only                  : pick/substitute below threshold, skip defers
+//   second_layer_defers_only    : only rows the 2nd-layer agent punted on
+//                                 (human_reviewer == auto:defer-to-human).
+//                                 Only meaningful for 2nd-layer prefill CSVs.
+//   all                         : everything (even auto-accept-eligible rows)
 function passesQueueFilter(r) {
   const dec = (r.agent_decision || "").toLowerCase();
   const isDefer = dec === "defer";
@@ -626,6 +687,8 @@ function passesQueueFilter(r) {
   switch (state.queueFilter) {
     case "defers_only": return isDefer;
     case "below_only":  return !isAutoEligible && !isDefer;
+    case "second_layer_defers_only":
+      return (r.human_reviewer || "") === SECOND_LAYER_DEFER_TAG;
     case "all":         return true;
     case "below_and_defers":
     default:            return !isAutoEligible || isDefer;
@@ -673,8 +736,11 @@ function autoArtifactPrePass() {
     const hd = r.human_decision || "";
     const eligible = qualifiesForAutoArtifact(r);
     const isAutoArtStamp = hd === "artifact" && r.human_reviewer === AUTO_ARTIFACT_TAG;
-    const isAutoAccept = hd === "accept";   // produced only by autoAcceptPrePass
-    const isOverwritable = hd === "" || isAutoAccept;
+    const isAutoAccept = hd === "accept" && !isUpstreamPrefill(r);   // produced only by autoAcceptPrePass
+    // Upstream 2nd-layer prefills (including its auto:defer-to-human rows
+    // which have empty human_decision) must not be overwritten by this app's
+    // heuristic. The reviewer reaches them via the dedicated filter instead.
+    const isOverwritable = !isUpstreamPrefill(r) && (hd === "" || isAutoAccept);
     if (isOverwritable && eligible) {
       r.human_decision = "artifact";
       r.human_final_token = "-";
@@ -701,6 +767,9 @@ function autoAcceptPrePass() {
   let stamped = 0, unstamped = 0;
   for (const r of state.decisionsRows) {
     const hd = r.human_decision || "";
+    // Never touch upstream prefills — even the auto:defer-to-human rows
+    // (empty human_decision) belong to the 2nd-layer agent's bookkeeping.
+    if (isUpstreamPrefill(r)) continue;
     const eligible = qualifiesForAutoAccept(r);
     if (hd === "" && eligible) {
       r.human_decision = "accept";
@@ -727,13 +796,23 @@ function buildQueue() {
   // detect existing decisions in renderSlot() and paint the banner.
   const q = [];
   const showAll = state.queueFilter === "all";
+  const isSecondLayerDeferFilter = state.queueFilter === "second_layer_defers_only";
   state.decisionsRows.forEach((r, i) => {
     const hd = r.human_decision || "";
     const wasAutoAccepted = hd === "accept" && qualifiesForAutoAccept(r);
     const wasAutoArtifact = hd === "artifact" && r.human_reviewer === AUTO_ARTIFACT_TAG;
+    // 2nd-layer prefills with a concrete decision (accept/override/artifact)
+    // are pre-decided and should be skipped from default queues — same as
+    // our own auto-stamps. The auto:defer-to-human rows have empty hd so
+    // this predicate doesn't catch them; they flow through the filter below.
+    const isUpstreamDecided = hd !== "" && isUpstreamPrefill(r);
     // Auto-stamped rows never need review by default. The "all" filter is
     // the escape hatch: include them so the reviewer can audit pre-fills.
-    if ((wasAutoAccepted || wasAutoArtifact) && !showAll) return;
+    // The dedicated 2nd-layer-defers filter also bypasses the skip so the
+    // user can audit upstream-decided rows if they explicitly ask (none of
+    // them will pass the filter anyway, but keeping the branch symmetric).
+    if ((wasAutoAccepted || wasAutoArtifact || isUpstreamDecided) &&
+        !showAll && !isSecondLayerDeferFilter) return;
     if (!passesQueueFilter(r)) return;
     q.push(i);
   });
@@ -762,10 +841,20 @@ function recomputeStats() {
 
   const total = state.decisionsRows.length;
   let auto = 0, autoArt = 0, humanArt = 0, done = 0, eligibleArt = 0;
+  let upstreamPrefill = 0;   // 2nd-layer accept/override/artifact rows
   for (const r of state.decisionsRows) {
     if (qualifiesForAutoArtifact(r)) eligibleArt++;
     const hd = r.human_decision || "";
     if (hd === "") continue;
+    if (isUpstreamPrefill(r)) {
+      // 2nd-layer agent already pre-filled this row. Bucket it with the
+      // auto-accept count (so "to review" reflects only what's actually
+      // queued) but track it separately for the label breakdown.
+      auto++;
+      upstreamPrefill++;
+      if (hd === "artifact" || isArtifactDecision(r)) humanArt++;
+      continue;
+    }
     if (hd === "accept" && qualifiesForAutoAccept(r)) {
       auto++;
     } else if (hd === "artifact" && r.human_reviewer === AUTO_ARTIFACT_TAG) {
@@ -827,7 +916,11 @@ function recomputeStats() {
     }
   }
   const autoLab = $("stat-auto-label");
-  if (autoLab) autoLab.textContent = `auto-accepted (≥${state.threshold.toFixed(2)})`;
+  if (autoLab) {
+    autoLab.textContent = upstreamPrefill > 0
+      ? `auto-accepted (≥${state.threshold.toFixed(2)} + ${upstreamPrefill} 2nd-layer prefill)`
+      : `auto-accepted (≥${state.threshold.toFixed(2)})`;
+  }
   const artLab = $("stat-auto-art-label");
   if (artLab) artLab.textContent =
     `auto-artifact (col ≤ ${state.lonelyColSize}, conf < ${state.lonelyConf.toFixed(2)})`;
@@ -980,22 +1073,30 @@ function paintExistingDecision(r) {
   }
   banner.classList.remove("hidden", "danger");
   const tok = r.human_final_token || "";
+  const upstream = isUpstreamPrefill(r);
+  // Short label for the source of the prefill — e.g. "auto:second-layer-v0.5.2"
+  // becomes "(2nd-layer agent)", "auto:first-agent-high-conf" stays explicit.
+  const upstreamLabel = upstream
+    ? (r.human_reviewer === "auto:first-agent-high-conf"
+        ? " · 1st-agent high-confidence prefill"
+        : ` · 2nd-layer prefill (${r.human_reviewer})`)
+    : "";
   let kind = hd, label = tok;
   if (hd === "override" && (tok === "" || tok === "-")) {
-    kind = "artifact";
+    kind = upstream ? `artifact${upstreamLabel}` : "artifact";
     label = "(deleted as artifact)";
     banner.classList.add("danger");
   } else if (hd === "override") {
     // figure out if it matches one of the streams
     const streamMatch = ["c","l","p"].find(s => (r[s] || "") === tok);
     if (streamMatch) {
-      kind = "pick stream";
+      kind = upstream ? `pick stream${upstreamLabel}` : "pick stream";
       label = `${tok} (from ${streamMatch})`;
       const node = document.querySelector(`.stream[data-src="${streamMatch}"]`);
       node.classList.add("user-picked");
       node.querySelector(".picked-tag").classList.remove("hidden");
     } else {
-      kind = "typed override";
+      kind = upstream ? `typed override${upstreamLabel}` : "typed override";
       // also paint the override box
       $("override-stream").classList.add("user-picked");
       $("override-stream").querySelector(".picked-tag").classList.remove("hidden");
@@ -1004,14 +1105,16 @@ function paintExistingDecision(r) {
       paintGloss("gloss-override", tok);
     }
   } else if (hd === "accept") {
-    kind = `accept (auto ≥${state.threshold.toFixed(2)})`;
+    kind = upstream
+      ? `accept${upstreamLabel}`
+      : `accept (auto ≥${state.threshold.toFixed(2)})`;
     label = tok;
   } else if (hd === "artifact") {
     // Our auto-artifact stamp lands here. Show it in red so the reviewer
     // notices the row is pre-filled and can clear/override if it's wrong.
     kind = r.human_reviewer === AUTO_ARTIFACT_TAG
       ? "auto-artifact (lonely col + disagree)"
-      : "artifact";
+      : (upstream ? `artifact${upstreamLabel}` : "artifact");
     label = "(deleted as artifact)";
     banner.classList.add("danger");
   }
@@ -1060,7 +1163,8 @@ function recomputeDoneCount() {
   for (const r of state.decisionsRows) {
     const hd = r.human_decision || "";
     if (hd === "") continue;
-    if (hd === "accept" && qualifiesForAutoAccept(r)) auto++;
+    if (isUpstreamPrefill(r)) auto++;
+    else if (hd === "accept" && qualifiesForAutoAccept(r)) auto++;
     else if (hd === "artifact" && r.human_reviewer === AUTO_ARTIFACT_TAG) autoArt++;
     else done++;
   }
@@ -1126,9 +1230,17 @@ function downloadCSV() {
   const csv = writeCSV(state.decisionsHeaders, state.decisionsRows);
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
+  // Filename: <Bookname>_human_reviewed.csv. The bookname is the part of
+  // the uploaded stem before the "__" separator (e.g. "Liji_7-8" from
+  // "Liji_7-8__2ndReviewed" or "Liji_7-8__20260515-..."). Fall back to the
+  // corpus column, then the full stem, if "__" isn't present.
+  const stem = state.originalStem || "";
+  const book = stem.includes("__")
+    ? stem.split("__")[0]
+    : ((state.decisionsRows[0] && state.decisionsRows[0].corpus) || stem || "corpus");
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${state.originalStem}__reviewed.csv`;
+  a.download = `${book}_human_reviewed.csv`;
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 0);
